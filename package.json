@@ -1,0 +1,19 @@
+{
+  "name": "@baised/memory-system-v2",
+  "version": "1.0.0",
+  "description": "Semantic memory system for AI agents with <20ms search",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "test": "node dist/test.js"
+  },
+  "dependencies": {
+    "sqlite3": "^5.1.6",
+    "openai": "^4.0.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.0.0",
+    "@types/node": "^20.0.0"
+  }
+}

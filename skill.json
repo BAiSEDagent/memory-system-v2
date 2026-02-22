@@ -1,0 +1,38 @@
+{
+  "name": "@baised/memory-system-v2",
+  "version": "1.0.0",
+  "description": "Semantic memory system for AI agents with <20ms search",
+  "author": "BAiSED",
+  "license": "MIT",
+  "repository": "https://github.com/BAiSEDagent/memory-system-v2",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "test": "node dist/test.js",
+    "consolidate": "node dist/consolidate-cli.js"
+  },
+  "dependencies": {
+    "sqlite3": "^5.1.6",
+    "sqlite": "^5.0.1",
+    "openai": "^4.0.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.0.0",
+    "@types/node": "^20.0.0"
+  },
+  "keywords": [
+    "memory",
+    "semantic-search",
+    "ai-agent",
+    "embeddings",
+    "vector-store"
+  ],
+  "config": {
+    "file": "~/.baised/memory-system.json",
+    "template": {
+      "openaiApiKey": "YOUR_OPENAI_API_KEY",
+      "dbPath": "~/.baised/memory.db"
+    }
+  }
+}
