@@ -1,14 +1,16 @@
 import sqlite3 from 'sqlite3';
 import { open, Database } from 'sqlite';
-import { Memory, MemoryQuery, SearchResult } from './types';
-import { cosineSimilarity } from './embeddings';
+import { Memory, MemoryQuery, SearchResult, MemoryScope, MemoryStatus, WriteResult } from './types';
+import { generateEmbedding, cosineSimilarity } from './embeddings';
+import { redactSecrets, containsSecrets } from './security';
+import crypto from 'crypto';
 
 export class VectorStore {
   private db: Database<sqlite3.Database, sqlite3.Statement> | null = null;
-  private memories: Map<string, Memory> = new Map(); // In-memory cache for <20ms search
+  private memories: Map<string, Memory> = new Map();
+  private currentScope: MemoryScope = 'global';
   
   async initialize(dbPath: string = '~/.baised/memory.db'): Promise<void> {
-    // Expand ~ to home directory
     const resolvedPath = dbPath.replace('~', process.env.HOME || '');
     
     this.db = await open({
@@ -16,36 +18,45 @@ export class VectorStore {
       driver: sqlite3.Database,
     });
     
-    // Create tables
     await this.db.exec(`
       CREATE TABLE IF NOT EXISTS memories (
         id TEXT PRIMARY KEY,
         type TEXT NOT NULL,
         content TEXT NOT NULL,
         embedding BLOB NOT NULL,
+        scope TEXT NOT NULL DEFAULT 'global',
+        status TEXT NOT NULL DEFAULT 'active',
+        superseded_by TEXT,
+        supersedes TEXT,
+        cluster_id TEXT,
         metadata TEXT NOT NULL,
+        content_hash TEXT NOT NULL,
+        redacted INTEGER DEFAULT 0,
+        redaction_count INTEGER DEFAULT 0,
         created_at INTEGER DEFAULT (strftime('%s', 'now')),
         updated_at INTEGER DEFAULT (strftime('%s', 'now'))
       );
       
       CREATE INDEX IF NOT EXISTS idx_type ON memories(type);
+      CREATE INDEX IF NOT EXISTS idx_scope ON memories(scope);
+      CREATE INDEX IF NOT EXISTS idx_status ON memories(status);
       CREATE INDEX IF NOT EXISTS idx_created ON memories(created_at);
+      CREATE INDEX IF NOT EXISTS idx_cluster ON memories(cluster_id);
       CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(content, content_rowid=rowid);
     `);
     
-    // Load into memory cache
     await this.loadIntoMemory();
   }
   
   private async loadIntoMemory(): Promise<void> {
     if (!this.db) return;
     
-    const rows = await this.db.all('SELECT * FROM memories');
+    const rows = await this.db.all('SELECT * FROM memories WHERE status != "archived"');
     for (const row of rows) {
       this.memories.set(row.id, this.rowToMemory(row));
     }
     
-    console.log(`[VectorStore] Loaded ${this.memories.size} memories into cache`);
+    console.log(`[VectorStore] Loaded ${this.memories.size} active memories into cache`);
   }
   
   private rowToMemory(row: any): Memory {
@@ -54,48 +65,158 @@ export class VectorStore {
       type: row.type,
       content: row.content,
       embedding: Buffer.from(row.embedding).toJSON().data,
+      scope: row.scope as MemoryScope,
+      status: row.status as MemoryStatus,
+      supersededBy: row.superseded_by,
+      supersedes: row.supersedes ? JSON.parse(row.supersedes) : undefined,
+      clusterId: row.cluster_id,
       metadata: JSON.parse(row.metadata),
+      contentHash: row.content_hash,
+      redacted: row.redacted === 1,
+      redactionCount: row.redaction_count,
+    };
+  }
+  
+  private memoryToRow(memory: Memory): any {
+    return {
+      id: memory.id,
+      type: memory.type,
+      content: memory.content,
+      embedding: Buffer.from(new Float64Array(memory.embedding).buffer),
+      scope: memory.scope,
+      status: memory.status,
+      superseded_by: memory.supersededBy,
+      supersedes: memory.supersedes ? JSON.stringify(memory.supersedes) : null,
+      cluster_id: memory.clusterId,
+      metadata: JSON.stringify(memory.metadata),
+      content_hash: memory.contentHash,
+      redacted: memory.redacted ? 1 : 0,
+      redaction_count: memory.redactionCount || 0,
     };
   }
   
   /**
-   * Add memory to store
+   * Add memory with safety checks
    */
-  async add(memory: Memory): Promise<void> {
+  async add(
+    type: string,
+    content: string,
+    metadata: Partial<Memory['metadata']> = {},
+    scope?: MemoryScope
+  ): Promise<WriteResult> {
     if (!this.db) throw new Error('Store not initialized');
     
-    // Add to SQLite
+    // 1. Check for secrets
+    const secretCheck = containsSecrets(content);
+    if (secretCheck.hasSecrets) {
+      console.warn(`[Security] Secrets detected: ${secretCheck.types.join(', ')}`);
+      console.warn('[Security] Use createSecretPointer() instead of storing values');
+    }
+    
+    // 2. Redact secrets
+    const redaction = redactSecrets(content);
+    const safeContent = redaction.content;
+    
+    // 3. Generate embedding from SAFE content
+    const embedding = await generateEmbedding(safeContent);
+    
+    // 4. Compute content hash for deduplication
+    const contentHash = crypto.createHash('sha256').update(safeContent).digest('hex');
+    
+    // 5. Check for exact duplicates
+    const existing = await this.findByHash(contentHash);
+    if (existing && existing.status === 'active') {
+      console.log(`[VectorStore] Duplicate detected, returning existing: ${existing.id}`);
+      return {
+        id: existing.id,
+        redactionsApplied: redaction.redacted,
+        redactionCount: redaction.redactionCount,
+        storedType: type as any,
+        scope: scope || this.currentScope,
+        dedupedInto: existing.id,
+      };
+    }
+    
+    const memory: Memory = {
+      id: `${type}_${Date.now()}_${Math.random().toString(36).slice(2)}`,
+      type: type as any,
+      content: safeContent,
+      embedding,
+      scope: scope || this.currentScope,
+      status: 'active',
+      contentHash,
+      redacted: redaction.redacted,
+      redactionCount: redaction.redactionCount,
+      metadata: {
+        timestamp: Date.now(),
+        confidence: 1,
+        ...metadata,
+      },
+    };
+    
     await this.db.run(
-      `INSERT OR REPLACE INTO memories (id, type, content, embedding, metadata)
-       VALUES (?, ?, ?, ?, ?)`,
+      `INSERT INTO memories 
+       (id, type, content, embedding, scope, status, metadata, content_hash, redacted, redaction_count)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       memory.id,
       memory.type,
       memory.content,
-      Buffer.from(new Float64Array(memory.embedding).buffer),
-      JSON.stringify(memory.metadata)
+      this.memoryToRow(memory).embedding,
+      memory.scope,
+      memory.status,
+      JSON.stringify(memory.metadata),
+      memory.contentHash,
+      memory.redacted ? 1 : 0,
+      memory.redactionCount
     );
     
-    // Update in-memory cache
     this.memories.set(memory.id, memory);
+    
+    return {
+      id: memory.id,
+      redactionsApplied: redaction.redacted,
+      redactionCount: redaction.redactionCount,
+      storedType: type as any,
+      scope: memory.scope,
+    };
+  }
+  
+  private async findByHash(hash: string): Promise<Memory | undefined> {
+    if (!this.db) return undefined;
+    const row = await this.db.get('SELECT * FROM memories WHERE content_hash = ?', hash);
+    return row ? this.rowToMemory(row) : undefined;
   }
   
   /**
-   * Semantic search - <20ms with in-memory cache
+   * Search with scope filtering
    */
   async search(query: MemoryQuery): Promise<SearchResult[]> {
     const startTime = Date.now();
     
-    let candidates = Array.from(this.memories.values());
+    let candidates = Array.from(this.memories.values()).filter(m => m.status === 'active');
     
-    // Filter by type
+    // Scope filter
+    if (query.scope) {
+      const scopes = Array.isArray(query.scope) ? query.scope : [query.scope];
+      candidates = candidates.filter(m => scopes.includes(m.scope));
+    }
+    
+    // Type filter
     if (query.type) {
       candidates = candidates.filter(m => m.type === query.type);
     }
     
-    // Filter by tags
+    // Tags filter
     if (query.tags && query.tags.length > 0) {
       candidates = candidates.filter(m => 
         query.tags!.some(tag => m.metadata.tags?.includes(tag))
+      );
+    }
+    
+    // Confidence filter
+    if (query.minConfidence) {
+      candidates = candidates.filter(m => 
+        (m.metadata.confidence || 1) >= query.minConfidence
       );
     }
     
@@ -103,31 +224,42 @@ export class VectorStore {
     let results: SearchResult[] = [];
     
     if (query.embedding) {
-      // Vector similarity search
       results = candidates.map(memory => ({
         memory,
         similarity: cosineSimilarity(query.embedding!, memory.embedding),
       }));
     } else if (query.text) {
-      // Text-based search (slower, falls back to FTS)
+      const queryEmbedding = await generateEmbedding(query.text);
       results = candidates.map(memory => ({
         memory,
-        similarity: this.textSimilarity(query.text!, memory.content),
+        similarity: cosineSimilarity(queryEmbedding, memory.embedding),
       }));
     }
     
-    // Filter by confidence
-    if (query.minConfidence) {
-      results = results.filter(r => 
-        (r.memory.metadata.confidence || 1) >= query.minConfidence!
-      );
-    }
-    
-    // Sort by similarity and limit
-    results.sort((a, b) => b.similarity - a.similarity);
+    // Sort and boost by confidence + recency
+    results.sort((a, b) => {
+      const aBoost = (a.memory.metadata.confidence || 1) * 0.15 + 
+                     (a.memory.metadata.timestamp || 0) / Date.now() * 0.1;
+      const bBoost = (b.memory.metadata.confidence || 1) * 0.15 + 
+                     (b.memory.metadata.timestamp || 0) / Date.now() * 0.1;
+      return (b.similarity + bBoost) - (a.similarity + aBoost);
+    });
     
     const limit = query.limit || 10;
     results = results.slice(0, limit);
+    
+    // Add explain data if requested
+    if (query.explain) {
+      results = results.map(r => ({
+        ...r,
+        explain: {
+          similarityWeight: r.similarity * 0.75,
+          confidenceWeight: (r.memory.metadata.confidence || 1) * 0.15,
+          freshnessWeight: ((r.memory.metadata.timestamp || 0) / Date.now()) * 0.1,
+          scopeMatch: query.scope ? r.memory.scope === query.scope : false,
+        },
+      }));
+    }
     
     const duration = Date.now() - startTime;
     console.log(`[VectorStore] Search completed in ${duration}ms, found ${results.length} results`);
@@ -135,36 +267,77 @@ export class VectorStore {
     return results;
   }
   
-  private textSimilarity(query: string, content: string): number {
-    // Simple text overlap for fallback
-    const queryWords = new Set(query.toLowerCase().split(/\s+/));
-    const contentWords = content.toLowerCase().split(/\s+/);
-    const matches = contentWords.filter(w => queryWords.has(w)).length;
-    return matches / Math.max(queryWords.size, contentWords.length * 0.1);
-  }
-  
   /**
-   * Get memory by ID
+   * Mark memory as superseded (reversible consolidation)
    */
-  async get(id: string): Promise<Memory | undefined> {
-    // Check in-memory cache first
-    return this.memories.get(id);
-  }
-  
-  /**
-   * Delete memory
-   */
-  async delete(id: string): Promise<void> {
+  async supersede(oldId: string, newId: string): Promise<void> {
     if (!this.db) throw new Error('Store not initialized');
     
-    await this.db.run('DELETE FROM memories WHERE id = ?', id);
-    this.memories.delete(id);
+    await this.db.run(
+      'UPDATE memories SET status = ?, superseded_by = ?, updated_at = ? WHERE id = ?',
+      'superseded',
+      newId,
+      Date.now(),
+      oldId
+    );
+    
+    const old = this.memories.get(oldId);
+    if (old) {
+      old.status = 'superseded';
+      old.supersededBy = newId;
+    }
   }
   
   /**
-   * Get all memories of a type
+   * Archive old low-confidence memories
    */
-  async getByType(type: string): Promise<Memory[]> {
-    return Array.from(this.memories.values()).filter(m => m.type === type);
+  async archive(oldIds: string[]): Promise<void> {
+    if (!this.db) throw new Error('Store not initialized');
+    
+    for (const id of oldIds) {
+      await this.db.run(
+        'UPDATE memories SET status = ?, updated_at = ? WHERE id = ?',
+        'archived',
+        Date.now(),
+        id
+      );
+      
+      const mem = this.memories.get(id);
+      if (mem) {
+        mem.status = 'archived';
+      }
+    }
+  }
+  
+  /**
+   * Update fact verification timestamp
+   */
+  async verifyFact(id: string): Promise<void> {
+    if (!this.db) throw new Error('Store not initialized');
+    
+    const memory = this.memories.get(id);
+    if (!memory) return;
+    
+    memory.metadata.lastVerifiedAt = Date.now();
+    
+    await this.db.run(
+      'UPDATE memories SET metadata = ? WHERE id = ?',
+      JSON.stringify(memory.metadata),
+      id
+    );
+  }
+  
+  /**
+   * Get all active memories
+   */
+  async getActive(): Promise<Memory[]> {
+    return Array.from(this.memories.values()).filter(m => m.status === 'active');
+  }
+  
+  /**
+   * Set current default scope
+   */
+  setScope(scope: MemoryScope): void {
+    this.currentScope = scope;
   }
 }

@@ -1,78 +1,191 @@
-import { Memory, MemoryType } from './types';
-import { cosineSimilarity } from './embeddings';
-
 /**
- * Auto-consolidation logic for memory system
- * - Deduplicates similar memories
- * - Summarizes clusters of related memories
- * - Archives old memories
+ * Reversible Consolidation
+ * 
+ * Non-destructive deduplication and summarization
+ * Originals are preserved, linked via supersede relationships
  */
 
-export interface ConsolidationConfig {
-  similarityThreshold: number;  // Merge memories above this similarity (default: 0.92)
-  maxAgeDays: number;           // Archive memories older than this (default: 90)
-  minClusterSize: number;       // Min memories to trigger summarization (default: 5)
-}
+import { Memory, ConsolidationConfig } from './types';
+import { cosineSimilarity } from './embeddings';
+import crypto from 'crypto';
 
 const DEFAULT_CONFIG: ConsolidationConfig = {
   similarityThreshold: 0.92,
   maxAgeDays: 90,
   minClusterSize: 5,
+  archiveThreshold: 0.5,
 };
 
+export interface ConsolidationPlan {
+  toSupersede: { oldId: string; newId: string; reason: 'duplicate' | 'cluster' }[];
+  toArchive: string[];
+  toSummarize: string[][];
+}
+
 /**
- * Find duplicate memories based on embedding similarity
+ * Find duplicates based on content hash or high similarity
  */
 export function findDuplicates(
   memories: Memory[],
   threshold: number = DEFAULT_CONFIG.similarityThreshold
-): string[][] {
-  const duplicates: string[][] = [];
+): Map<string, string[]> {
+  const duplicates = new Map<string, string[]>(); // canonicalId -> duplicateIds
   const processed = new Set<string>();
   
-  for (let i = 0; i < memories.length; i++) {
-    if (processed.has(memories[i].id)) continue;
+  for (const memory of memories) {
+    if (processed.has(memory.id)) continue;
+    if (memory.status !== 'active') continue;
     
-    const cluster = [memories[i].id];
+    const cluster = [memory.id];
     
-    for (let j = i + 1; j < memories.length; j++) {
-      if (processed.has(memories[j].id)) continue;
+    for (const other of memories) {
+      if (processed.has(other.id)) continue;
+      if (other.id === memory.id) continue;
+      if (other.status !== 'active') continue;
       
-      const similarity = cosineSimilarity(
-        memories[i].embedding,
-        memories[j].embedding
-      );
+      // Check content hash first (exact match)
+      if (memory.contentHash === other.contentHash) {
+        cluster.push(other.id);
+        processed.add(other.id);
+        continue;
+      }
       
+      // Check semantic similarity
+      const similarity = cosineSimilarity(memory.embedding, other.embedding);
       if (similarity >= threshold) {
-        cluster.push(memories[j].id);
-        processed.add(memories[j].id);
+        cluster.push(other.id);
+        processed.add(other.id);
       }
     }
     
     if (cluster.length > 1) {
-      duplicates.push(cluster);
+      duplicates.set(memory.id, cluster.slice(1));
     }
     
-    processed.add(memories[i].id);
+    processed.add(memory.id);
   }
   
   return duplicates;
 }
 
 /**
- * Summarize a cluster of memories into one
+ * Find clusters of related memories for summarization
  */
-export function summarizeCluster(memories: Memory[]): string {
-  // Extract key information from all memories
-  const contents = memories.map(m => m.content);
+export function findClusters(
+  memories: Memory[],
+  threshold: number = 0.85,
+  minSize: number = DEFAULT_CONFIG.minClusterSize
+): string[][] {
+  const clusters: string[][] = [];
+  const assigned = new Set<string>();
   
-  // Simple extraction-based summary (in production, use LLM)
+  // Group by type first
+  const byType = groupBy(memories.filter(m => m.status === 'active'), 'type');
+  
+  for (const [type, typeMemories] of Object.entries(byType)) {
+    for (const memory of typeMemories) {
+      if (assigned.has(memory.id)) continue;
+      
+      const cluster = [memory.id];
+      assigned.add(memory.id);
+      
+      for (const other of typeMemories) {
+        if (assigned.has(other.id)) continue;
+        
+        const similarity = cosineSimilarity(memory.embedding, other.embedding);
+        if (similarity >= threshold) {
+          cluster.push(other.id);
+          assigned.add(other.id);
+        }
+      }
+      
+      if (cluster.length >= minSize) {
+        clusters.push(cluster);
+      }
+    }
+  }
+  
+  return clusters;
+}
+
+/**
+ * Find old low-confidence memories to archive
+ */
+export function findArchivable(
+  memories: Memory[],
+  maxAgeDays: number = DEFAULT_CONFIG.maxAgeDays,
+  threshold: number = DEFAULT_CONFIG.archiveThreshold
+): string[] {
+  const cutoffTime = Date.now() - (maxAgeDays * 24 * 60 * 60 * 1000);
+  
+  return memories
+    .filter(m => {
+      if (m.status !== 'active') return false;
+      const isOld = (m.metadata.timestamp || 0) < cutoffTime;
+      const lowConfidence = (m.metadata.confidence || 1) < threshold;
+      return isOld && lowConfidence;
+    })
+    .map(m => m.id);
+}
+
+/**
+ * Generate summary for a cluster
+ */
+export function generateSummary(memories: Memory[]): string {
+  const contents = memories.map(m => m.content);
   const commonPrefix = findCommonPrefix(contents);
   const keyPoints = extractKeyPoints(contents);
   
   return `Summary of ${memories.length} related memories:\n` +
          `Topic: ${commonPrefix}\n` +
          `Key points:\n${keyPoints.map(p => `- ${p}`).join('\n')}`;
+}
+
+/**
+ * Plan consolidation without executing
+ */
+export function planConsolidation(
+  memories: Memory[],
+  config: Partial<ConsolidationConfig> = {}
+): ConsolidationPlan {
+  const fullConfig = { ...DEFAULT_CONFIG, ...config };
+  
+  const plan: ConsolidationPlan = {
+    toSupersede: [],
+    toArchive: [],
+    toSummarize: [],
+  };
+  
+  // Find duplicates
+  const duplicates = findDuplicates(memories, fullConfig.similarityThreshold);
+  for (const [canonicalId, duplicateIds] of duplicates.entries()) {
+    for (const dupId of duplicateIds) {
+      plan.toSupersede.push({
+        oldId: dupId,
+        newId: canonicalId,
+        reason: 'duplicate',
+      });
+    }
+  }
+  
+  // Find clusters
+  const clusters = findClusters(memories, 0.85, fullConfig.minClusterSize);
+  plan.toSummarize = clusters;
+  
+  // Find archivable
+  plan.toArchive = findArchivable(memories, fullConfig.maxAgeDays, fullConfig.archiveThreshold);
+  
+  return plan;
+}
+
+// Helpers
+function groupBy<T>(array: T[], key: keyof T): Record<string, T[]> {
+  return array.reduce((acc, item) => {
+    const k = String(item[key]);
+    acc[k] = acc[k] || [];
+    acc[k].push(item);
+    return acc;
+  }, {} as Record<string, T[]>);
 }
 
 function findCommonPrefix(strings: string[]): string {
@@ -94,7 +207,6 @@ function findCommonPrefix(strings: string[]): string {
 }
 
 function extractKeyPoints(contents: string[]): string[] {
-  // Extract sentences that appear in multiple memories
   const allSentences = contents.flatMap(c => 
     c.split(/[.!?]+/).map(s => s.trim()).filter(s => s.length > 20)
   );
@@ -105,108 +217,9 @@ function extractKeyPoints(contents: string[]): string[] {
     sentenceCounts.set(normalized, (sentenceCounts.get(normalized) || 0) + 1);
   }
   
-  // Return sentences that appear in multiple memories
   return Array.from(sentenceCounts.entries())
     .filter(([_, count]) => count > 1)
     .sort((a, b) => b[1] - a[1])
     .slice(0, 5)
     .map(([sentence]) => sentence);
-}
-
-/**
- * Find memories that should be archived (old + low confidence)
- */
-export function findArchivableMemories(
-  memories: Memory[],
-  maxAgeDays: number = DEFAULT_CONFIG.maxAgeDays
-): string[] {
-  const cutoffTime = Date.now() - (maxAgeDays * 24 * 60 * 60 * 1000);
-  
-  return memories
-    .filter(m => {
-      const isOld = m.metadata.timestamp < cutoffTime;
-      const lowConfidence = (m.metadata.confidence || 1) < 0.5;
-      return isOld && lowConfidence;
-    })
-    .map(m => m.id);
-}
-
-/**
- * Main consolidation function
- * Returns actions to take (merge, summarize, archive)
- */
-export interface ConsolidationActions {
-  merge: string[][];           // Groups of IDs to merge
-  summarize: string[][];       // Groups to summarize
-  archive: string[];           // IDs to archive
-}
-
-export function planConsolidation(
-  memories: Memory[],
-  config: Partial<ConsolidationConfig> = {}
-): ConsolidationActions {
-  const fullConfig = { ...DEFAULT_CONFIG, ...config };
-  
-  // Find duplicates to merge
-  const duplicates = findDuplicates(memories, fullConfig.similarityThreshold);
-  
-  // Find clusters to summarize
-  const byType = groupBy(memories, 'type');
-  const toSummarize: string[][] = [];
-  
-  for (const [type, typeMemories] of Object.entries(byType)) {
-    if (typeMemories.length >= fullConfig.minClusterSize) {
-      // Find related memories within type
-      const clusters = clusterBySimilarity(typeMemories, 0.85);
-      for (const cluster of clusters) {
-        if (cluster.length >= fullConfig.minClusterSize) {
-          toSummarize.push(cluster.map(m => m.id));
-        }
-      }
-    }
-  }
-  
-  // Find old memories to archive
-  const toArchive = findArchivableMemories(memories, fullConfig.maxAgeDays);
-  
-  return {
-    merge: duplicates,
-    summarize: toSummarize,
-    archive: toArchive,
-  };
-}
-
-function groupBy<T>(array: T[], key: keyof T): Record<string, T[]> {
-  return array.reduce((acc, item) => {
-    const group = String(item[key]);
-    acc[group] = acc[group] || [];
-    acc[group].push(item);
-    return acc;
-  }, {} as Record<string, T[]>);
-}
-
-function clusterBySimilarity(memories: Memory[], threshold: number): Memory[][] {
-  const clusters: Memory[][] = [];
-  const assigned = new Set<string>();
-  
-  for (const memory of memories) {
-    if (assigned.has(memory.id)) continue;
-    
-    const cluster = [memory];
-    assigned.add(memory.id);
-    
-    for (const other of memories) {
-      if (assigned.has(other.id)) continue;
-      
-      const similarity = cosineSimilarity(memory.embedding, other.embedding);
-      if (similarity >= threshold) {
-        cluster.push(other);
-        assigned.add(other.id);
-      }
-    }
-    
-    clusters.push(cluster);
-  }
-  
-  return clusters;
 }

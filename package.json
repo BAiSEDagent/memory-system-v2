@@ -1,6 +1,6 @@
 {
   "name": "@baised/memory-system-v2",
-  "version": "1.0.0",
+  "version": "2.1.0",
   "description": "Semantic memory system for AI agents with <20ms search",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

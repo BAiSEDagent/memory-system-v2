@@ -1,27 +1,27 @@
 /**
- * Memory System v2 - Main API
+ * Memory System v2.1 - Main API
  * 
- * Usage:
- *   import { MemorySystem } from '@baised/memory-system-v2';
- *   
- *   const memory = new MemorySystem();
- *   await memory.initialize();
- *   
- *   // Add a memory
- *   await memory.add('learning', 'Learned that Jina Reader is 10x faster than browser');
- *   
- *   // Search memories
- *   const results = await memory.search({ 
- *     text: 'browser speed', 
- *     type: 'learning',
- *     limit: 5 
- *   });
+ * Scoped, safe, reversible semantic memory
  */
 
 import { VectorStore } from './store';
 import { generateEmbedding } from './embeddings';
-import { planConsolidation } from './consolidate';
-import { Memory, MemoryType, MemoryQuery, SearchResult } from './types';
+import { 
+  planConsolidation, 
+  generateSummary,
+  ConsolidationPlan 
+} from './consolidate';
+import { 
+  Memory, 
+  MemoryType, 
+  MemoryQuery, 
+  SearchResult, 
+  WriteResult,
+  MemoryScope,
+  ConsolidationConfig 
+} from './types';
+import { createSecretPointer } from './security';
+import crypto from 'crypto';
 
 export class MemorySystem {
   private store: VectorStore;
@@ -37,40 +37,25 @@ export class MemorySystem {
   }
   
   /**
-   * Add a new memory
+   * Add a new memory with safety checks and redaction
    */
   async add(
     type: MemoryType,
     content: string,
-    metadata: Partial<Memory['metadata']> = {}
-  ): Promise<Memory> {
+    metadata: Partial<Memory['metadata']> = {},
+    scope?: MemoryScope
+  ): Promise<WriteResult> {
     if (!this.initialized) throw new Error('MemorySystem not initialized');
     
-    const embedding = await generateEmbedding(content);
-    
-    const memory: Memory = {
-      id: `${type}_${Date.now()}_${Math.random().toString(36).slice(2)}`,
-      type,
-      content,
-      embedding,
-      metadata: {
-        timestamp: Date.now(),
-        confidence: 1,
-        ...metadata,
-      },
-    };
-    
-    await this.store.add(memory);
-    return memory;
+    return this.store.add(type, content, metadata, scope);
   }
   
   /**
-   * Search memories by text or embedding
+   * Search memories with semantic similarity + filters
    */
   async search(query: MemoryQuery): Promise<SearchResult[]> {
     if (!this.initialized) throw new Error('MemorySystem not initialized');
     
-    // Generate embedding if text query provided
     if (query.text && !query.embedding) {
       query = {
         ...query,
@@ -90,14 +75,6 @@ export class MemorySystem {
   }
   
   /**
-   * Delete a memory
-   */
-  async delete(id: string): Promise<void> {
-    if (!this.initialized) throw new Error('MemorySystem not initialized');
-    await this.store.delete(id);
-  }
-  
-  /**
    * Get all memories of a specific type
    */
   async getByType(type: MemoryType): Promise<Memory[]> {
@@ -106,49 +83,187 @@ export class MemorySystem {
   }
   
   /**
-   * Run consolidation to deduplicate and summarize memories
+   * Set default scope for future writes
    */
-  async consolidate(): Promise<void> {
-    if (!this.initialized) throw new Error('MemorySystem not initialized');
-    
-    // Get all memories
-    const allMemories = await this.store.getByType('conversation');
-    allMemories.push(...await this.store.getByType('learning'));
-    allMemories.push(...await this.store.getByType('fact'));
-    allMemories.push(...await this.store.getByType('task'));
-    allMemories.push(...await this.store.getByType('preference'));
-    
-    // Plan consolidation
-    const actions = planConsolidation(allMemories);
-    
-    console.log(`[Consolidation] Found ${actions.merge.length} duplicates, ${actions.summarize.length} clusters to summarize, ${actions.archive.length} to archive`);
-    
-    // Execute merges
-    for (const group of actions.merge) {
-      // Keep first, delete rest
-      for (let i = 1; i < group.length; i++) {
-        await this.store.delete(group[i]);
-      }
-    }
-    
-    // Archive old memories
-    for (const id of actions.archive) {
-      await this.store.delete(id);
-    }
+  setScope(scope: MemoryScope): void {
+    this.store.setScope(scope);
   }
   
   /**
-   * Migrate from old flat markdown format
+   * Verify a fact (updates lastVerifiedAt)
+   */
+  async verifyFact(id: string): Promise<void> {
+    if (!this.initialized) throw new Error('MemorySystem not initialized');
+    await this.store.verifyFact(id);
+  }
+  
+  /**
+   * Create a secret pointer (don't store the actual secret)
+   */
+  createSecretPointer(secretName: string): string {
+    return createSecretPointer(secretName);
+  }
+  
+  /**
+   * Plan consolidation without executing
+   * Returns what would be superseded, archived, or summarized
+   */
+  async planConsolidation(
+    config?: Partial<ConsolidationConfig>
+  ): Promise<ConsolidationPlan> {
+    if (!this.initialized) throw new Error('MemorySystem not initialized');
+    
+    const memories = await this.store.getActive();
+    return planConsolidation(memories, config);
+  }
+  
+  /**
+   * Execute reversible consolidation
+   * - Duplicates are superseded (not deleted)
+   * - Clusters are summarized
+   * - Old low-confidence memories are archived
+   */
+  async consolidate(config?: Partial<ConsolidationConfig>): Promise<{
+    superseded: number;
+    archived: number;
+    summariesCreated: number;
+  }> {
+    if (!this.initialized) throw new Error('MemorySystem not initialized');
+    
+    const memories = await this.store.getActive();
+    const plan = planConsolidation(memories, config);
+    
+    let supersededCount = 0;
+    let archivedCount = 0;
+    let summariesCreated = 0;
+    
+    // Supersede duplicates
+    for (const item of plan.toSupersede) {
+      await this.store.supersede(item.oldId, item.newId);
+      supersededCount++;
+    }
+    
+    // Archive old memories
+    if (plan.toArchive.length > 0) {
+      await this.store.archive(plan.toArchive);
+      archivedCount = plan.toArchive.length;
+    }
+    
+    // Create summaries for clusters
+    for (const cluster of plan.toSummarize) {
+      const clusterMemories = memories.filter(m => cluster.includes(m.id));
+      if (clusterMemories.length === 0) continue;
+      
+      const summary = generateSummary(clusterMemories);
+      const summaryResult = await this.add(
+        'learning',
+        summary,
+        {
+          tags: ['summary', 'auto-generated'],
+          confidence: 0.9,
+        },
+        clusterMemories[0]?.scope || 'global'
+      );
+      
+      // Link cluster to summary
+      // (would need store method to set clusterId)
+      
+      summariesCreated++;
+    }
+    
+    console.log(`[Consolidation] Superseded: ${supersededCount}, Archived: ${archivedCount}, Summaries: ${summariesCreated}`);
+    
+    return {
+      superseded: supersededCount,
+      archived: archivedCount,
+      summariesCreated,
+    };
+  }
+  
+  /**
+   * Upsert a fact by key (prevents duplicates)
+   */
+  async upsertFact(
+    key: string,
+    value: string,
+    metadata: Partial<Memory['metadata']> = {},
+    scope?: MemoryScope
+  ): Promise<WriteResult> {
+    if (!this.initialized) throw new Error('MemorySystem not initialized');
+    
+    // Search for existing fact with same key pattern
+    const existing = await this.search({
+      text: `factKey:${key}`,
+      type: 'fact',
+      scope: scope || 'global',
+      limit: 1,
+    });
+    
+    if (existing.length > 0 && existing[0].similarity > 0.95) {
+      // Update existing fact
+      const fact = existing[0].memory;
+      fact.content = `[${key}] ${value}`;
+      fact.metadata = { ...fact.metadata, ...metadata, updatedAt: Date.now() };
+      
+      // Note: This would need a store.update() method
+      // For now, we add as new and supersede old
+      const newResult = await this.add('fact', `[${key}] ${value}`, metadata, scope);
+      await this.store.supersede(fact.id, newResult.id);
+      
+      return { ...newResult, superseded: [fact.id] };
+    }
+    
+    // Create new fact
+    return this.add('fact', `[${key}] ${value}`, metadata, scope);
+  }
+  
+  /**
+   * Migrate from old flat markdown files
    */
   async migrateFromMarkdown(directory: string): Promise<number> {
-    // TODO: Implement migration from existing memory/YYYY-MM-DD.md files
+    if (!this.initialized) throw new Error('MemorySystem not initialized');
+    
+    // TODO: Implement markdown migration
+    // 1. Read all .md files
+    // 2. Parse frontmatter (type, tags, date)
+    // 3. Add each as memory with appropriate scope
+    // 4. Deduplicate during import
+    
     console.log(`[Migration] Would migrate from ${directory}`);
     return 0;
+  }
+  
+  /**
+   * Get system status
+   */
+  async getStats(): Promise<{
+    total: number;
+    active: number;
+    archived: number;
+    superseded: number;
+    byType: Record<string, number>;
+  }> {
+    if (!this.initialized) throw new Error('MemorySystem not initialized');
+    
+    const all = await this.store.getActive();
+    // Would need methods to get archived/superseded counts
+    
+    const byType: Record<string, number> = {};
+    for (const m of all) {
+      byType[m.type] = (byType[m.type] || 0) + 1;
+    }
+    
+    return {
+      total: all.length,
+      active: all.filter(m => m.status === 'active').length,
+      archived: all.filter(m => m.status === 'archived').length,
+      superseded: all.filter(m => m.status === 'superseded').length,
+      byType,
+    };
   }
 }
 
 // Re-exports
-export { Memory, MemoryType, MemoryQuery, SearchResult } from './types';
-export { VectorStore } from './store';
-export { generateEmbedding, cosineSimilarity } from './embeddings';
-export { planConsolidation, findDuplicates, summarizeCluster } from './consolidate';
+export { Memory, MemoryType, MemoryQuery, SearchResult, WriteResult, MemoryScope };
+export { createSecretPointer } from './security';
+export { ConsolidationConfig, ConsolidationPlan } from './consolidate';

@@ -1,239 +1,259 @@
-# Memory System v2
+# Memory System v2.1 (Master Builder Spec)
 
-**Semantic memory for AI agents with <20ms search.**
+**Semantic, scoped long-term memory for autonomous agents with safety controls, schema-validated writes, reversible consolidation, and fast retrieval via cached embeddings.**
 
-Replaces flat markdown memory files with a vector-based semantic search system that understands meaning, not just keywords.
+This skill replaces flat markdown memory with a structured memory OS:
+- **Typed memory** — conversations, learnings, facts, tasks, preferences
+- **Scoped storage** — project/user/session boundaries prevent cross-contamination
+- **Safe writes** — secret redaction + policies
+- **Reversible consolidation** — no destructive merges
+- **Deterministic retrieval** — filters + ranking
 
-## Overview
+---
 
-This skill provides:
-- 📊 **Semantic search** — Find memories by meaning, not just keywords (<20ms)
-- 🗂️ **5 memory types** — Conversations, learnings, facts, tasks, preferences
-- 🔄 **Auto-consolidation** — Deduplicates and summarizes automatically
-- 💾 **Persistent storage** — SQLite with in-memory cache for speed
-- 🔍 **Vector embeddings** — OpenAI text-embedding-3-small (1536-dim)
+## Execution Contract
 
-## Quick Start
+### When to use
+- You need long-term recall across sessions (preferences, facts, learnings, tasks)
+- You need "search by meaning" rather than keyword grep
+- You want memory to be queryable, deduped, and resumable after crashes
 
-### 1. Install
+### When NOT to use
+- **Storing secrets** (API keys, private keys, passwords, session tokens)
+- **Storing raw chat logs indiscriminately** ("everything the agent saw")
+- **Storing ephemeral scratchpad content** (use short-term / session memory elsewhere)
 
-```bash
-npm install
-npm run build
-```
+### Hard requirements
+- All writes **MUST** include: `type`, `content`, `scope`
+- All writes **MUST** pass safety scan (redaction + blocklist)
+- Consolidation **MUST** be reversible (supersede/cluster, never delete originals by default)
 
-### 2. Configure
+---
 
-Create `~/.baised/memory-system.json`:
-```json
-{
-  "openaiApiKey": "sk-...",
-  "dbPath": "~/.baised/memory.db"
-}
-```
+## Memory Types (Typed + Purposeful)
 
-Or set environment variable:
-```bash
-export OPENAI_API_KEY="sk-..."
-```
+### 1) conversation
+- High-level summary of a conversation outcome or context
+- Avoid raw transcripts unless required; prefer "decision summaries"
 
-### 3. Use in your agent
+### 2) learning
+- Patterns, lessons, what worked/failed, heuristics
+
+### 3) fact
+- Stable, verifiable constants and configuration hints
+- **NO credentials/secrets**. Use secret pointers only (see Safety)
+
+### 4) task
+- Active work items, blockers, next steps
+
+### 5) preference
+- User preferences, routing choices, style constraints
+
+---
+
+## Scope Model (Prevents Memory Bleed)
+
+Every memory is written with a **scope**:
+
+| Scope | Usage |
+|-------|-------|
+| `global` | Cross-project patterns, universal learnings |
+| `project:<name>` | Project-specific context (DEFAULT) |
+| `user:<id>` | User preferences, stable user context |
+| `session:<id>` | Ephemeral session memory (expires/consolidates) |
+
+**Rules:**
+- Default scope = `project:<current>`
+- `user:<id>` memories **MUST** be preferences or stable user context (no sensitive personal info)
+- `session:<id>` memories expire or get consolidated into higher-level learnings
+
+---
+
+## Safety Model (Non-Negotiable)
+
+### Disallowed content (MUST reject or redact)
+- API keys, private keys, seed phrases, passwords
+- Session tokens, cookies, Authorization headers
+- Any secret material that enables account access
+
+### Redaction
+- Apply secret detectors to content and metadata
+- Store redacted content by default
+- If a secret is required, store **ONLY a pointer**:
+  - `secret://openai_api_key`
+  - `secret://polygent_signing_key`
+
+### Fact type restrictions
+- **Allowed**: contract addresses, public URLs, non-sensitive IDs, environment variable names (NOT values)
+- **Not allowed**: credentials, tokens, raw IPs tied to personal identity
+
+---
+
+## Data Contract (Metadata Schema)
+
+All memory writes accept optional metadata, but metadata must follow:
+
+**Common fields:**
+- `tags`: string[]
+- `confidence`: number (0.0–1.0)
+- `source`: string (telegram|github|runtime|manual)
+- `timestamp`: number (ms)
+
+**Type-specific:**
+- `task`: `priority` (low|medium|high|critical), `status` (open|blocked|done)
+- `preference`: `category` (model-routing|tone|format|workflow)
+
+---
+
+## API Usage
+
+### Initialize
 
 ```typescript
 import { MemorySystem } from '@baised/memory-system-v2';
 
-const memory = new MemorySystem();
+const memory = new MemorySystem({
+  dbPath: "~/.baised/memory.db",
+  openaiApiKey: process.env.OPENAI_API_KEY
+});
+
 await memory.initialize();
+```
 
-// Add a learning
-await memory.add('learning', 
-  'Jina Reader extracts markdown 10x faster than browser screenshots',
-  { tags: ['browser', 'performance'], confidence: 0.95 }
+### Add memory (scoped)
+
+```typescript
+await memory.add(
+  'learning',
+  'Browser cascade: API -> Jina -> text browser -> full browser (use fastest viable)',
+  {
+    scope: 'project:baised',
+    tags: ['performance', 'retrieval'],
+    confidence: 1.0,
+    source: 'runtime',
+    timestamp: Date.now()
+  }
 );
+```
 
-// Search by meaning
+### Search memory (meaning + filters)
+
+```typescript
 const results = await memory.search({
   text: 'fast text extraction',
+  scope: 'project:baised',
   type: 'learning',
-  limit: 5
+  limit: 5,
+  minConfidence: 0.7
 });
-// Returns: [{ memory, similarity: 0.92 }, ...]
+
+// [{ memory, similarity, explain? }, ...]
 ```
 
-## Memory Types
+---
 
-### 1. Conversations
-Chat history and context with users.
-```typescript
-await memory.add('conversation', 
-  'User prefers Opus 4.6 for security audits',
-  { source: 'telegram', timestamp: Date.now() }
-);
-```
+## Retrieval Semantics (Deterministic)
 
-### 2. Learnings
-Lessons, patterns, what worked/failed.
-```typescript
-await memory.add('learning',
-  'Browser cascade: API (150ms) → Jina (1200ms) → Text browser (2800ms) → Full browser (5000ms)',
-  { tags: ['performance', 'browser'], confidence: 1.0 }
-);
-```
+**Ranking:**
+- Primary: cosine similarity
+- Boosters: confidence, recency, scope match
 
-### 3. Facts
-Constants, credentials, addresses.
-```typescript
-await memory.add('fact',
-  'VPS IP: 72.61.138.205, API port: 3000',
-  { tags: ['infrastructure', 'vps'] }
-);
-```
+**Filters applied first:**
+- scope / type / tags / status / minConfidence
 
-### 4. Tasks
-Active work, blockers, next steps.
-```typescript
-await memory.add('task',
-  'Fix Polygent signature bug — invalid signature errors on live orders',
-  { tags: ['polygent', 'bug'], priority: 'high' }
-);
-```
+**Optional:** `explain: true` returns why each result ranked highly
 
-### 5. Preferences
-User likes, model routing, style choices.
-```typescript
-await memory.add('preference',
-  'Adam prefers Sonnet 4.6 for design reviews',
-  { category: 'model-routing' }
-);
-```
+**Rules:**
+- Never return archived memories unless `includeArchived=true`
+- Prefer higher-confidence + recently-validated facts
 
-## API Reference
+---
 
-### `memory.add(type, content, metadata?)`
+## Consolidation (Reversible, Not Destructive)
 
-Add a new memory.
+Consolidation never deletes originals by default.
 
-**Parameters:**
-- `type`: MemoryType ('conversation' | 'learning' | 'fact' | 'task' | 'preference')
-- `content`: string - The memory content
-- `metadata?`: object - Optional metadata (tags, confidence, source, timestamp)
+### Deduplication
+If similarity > 0.92 OR identical content hash:
+1. Create/keep a canonical memory
+2. Mark duplicates as `superseded`
+3. Record `supersedes[]` links
 
-**Returns:** `Promise<Memory>`
+### Clustering
+If 5+ related memories:
+1. Create a summary memory (type: learning or conversation)
+2. Assign `cluster_id`
+3. Link sources to the summary
 
-### `memory.search(query)`
+### Archiving
+If memory > 90 days and confidence < 0.5:
+1. Set `status=archived`
+2. Do NOT delete unless explicit user request
 
-Semantic search with filters.
-
-**Parameters:**
-- `query.text?`: string - Search by text (auto-embeds)
-- `query.embedding?`: number[] - Search by pre-computed embedding
-- `query.type?`: MemoryType - Filter by type
-- `query.tags?`: string[] - Filter by tags
-- `query.limit?`: number - Max results (default: 10)
-- `query.minConfidence?`: number - Minimum confidence threshold
-
-**Returns:** `Promise<SearchResult[]>` — Memories sorted by similarity
-
-### `memory.get(id)`
-
-Get a specific memory by ID.
-
-### `memory.delete(id)`
-
-Delete a memory.
-
-### `memory.getByType(type)`
-
-Get all memories of a specific type.
-
-### `memory.consolidate()`
-
-Run auto-consolidation to:
-- Deduplicate similar memories (>0.92 similarity)
-- Summarize clusters of related memories
-- Archive old, low-confidence memories (>90 days)
-
-### `memory.migrateFromMarkdown(directory)`
-
-Migrate from old flat markdown files to semantic memory.
-
-## Performance
-
-- **Search latency**: <20ms for 1000 memories (in-memory cache)
-- **Embedding generation**: ~300ms (OpenAI API call)
-- **Storage**: SQLite with persistence
-- **Cache**: Hot memories kept in memory for instant access
-
-## Consolidation Strategy
-
-Memories are automatically consolidated based on:
-
-1. **Similarity**: Memories >0.92 cosine similarity are merged
-2. **Age**: Memories >90 days with <0.5 confidence are archived
-3. **Clustering**: Groups of 5+ related memories are summarized
-
-Run manually:
-```bash
-npm run consolidate
-```
-
-Or programmatically:
 ```typescript
 await memory.consolidate();
 ```
 
+---
+
+## Performance Contract (Honest + Testable)
+
+**Search target:**
+- `<20ms median` for ~1,000 memories when embeddings are cached in memory (warm cache)
+- Cold start: first query may be slower
+- Embedding generation depends on API latency
+
+**Benchmark requirements:**
+Provide a `npm run benchmark` script that reports p50/p95 latency and memory count.
+
+---
+
 ## Migration from Markdown
 
 ```typescript
-// Migrate existing memory files
 const count = await memory.migrateFromMarkdown('~/memory');
 console.log(`Migrated ${count} memories`);
 ```
 
-## Testing
+**Migration rules:**
+- Deduplicate during import (hash-based)
+- Assign scope based on folder naming or default project scope
 
-```bash
-npm test
-```
+---
 
-Verifies:
-- ✓ Add 100 memories
-- ✓ Search <20ms target
-- ✓ Filter by type and tags
-- ✓ Auto-consolidation
+## Best Practices (Master Builder Rules)
 
-## Architecture
+1. **Write less, but higher-quality:** memory is for decisions, not logs
+2. **Always scope writes** to avoid cross-project contamination
+3. **Never store secrets**—store secret pointers only
+4. **Prefer learnings** over raw conversation dumps
+5. **Consolidate regularly;** stale memory is technical debt
+6. **Facts must be verifiable** and should include `lastVerifiedAt` when applicable
 
-```
-┌─────────────────┐
-│   MemorySystem  │  <- Main API
-└────────┬────────┘
-         │
-    ┌────┴────┬──────────────┐
-    │         │              │
-┌───▼───┐ ┌───▼────┐ ┌───────▼──────┐
-│ Store │ │Embed   │ │ Consolidate  │
-│(SQLite│ │(OpenAI)│ │ (Dedupe/     │
-│+Cache)│ │        │ │  Summarize)  │
-└───────┘ └────────┘ └──────────────┘
-```
+---
 
-## Comparison: Old vs New
+## Troubleshooting
 
-| Feature | Flat Markdown | Memory System v2 |
-|---------|--------------|------------------|
-| Search | grep (exact) | Semantic (<20ms) |
-| Structure | Files by date | 5 typed categories |
-| Deduplication | None | Auto (>0.92 sim) |
-| Summarization | Manual | Auto clusters |
-| Persistence | Git | SQLite |
-| Query | Filename | Meaning |
+**"Search is slow"**
+- Ensure cache is enabled and warmed
+- Reduce scope or add tags filters
+- Benchmark with warm cache
+
+**"Memory bloat"**
+- Run `consolidate()`
+- Tighten write rules (higher confidence threshold)
+
+**"Incorrect recall"**
+- Lower similarity threshold can increase noise
+- Use scope + type + minConfidence filters
+
+---
 
 ## License
 
-MIT — Free to use and modify
+MIT
 
 ## Credits
 
-Inspired by kellyclaudeai/memory-system-v2  
-Built for the BAiSED agent ecosystem
+- Inspired by kellyclaudeai/memory-system-v2
+- Built for the BAiSED agent ecosystem
