@@ -4,7 +4,7 @@
  * Scoped, safe, reversible semantic memory
  */
 
-import { VectorStore } from './store';
+import { VectorStore, StoreConfig } from './store';
 import { generateEmbedding } from './embeddings';
 import { 
   planConsolidation, 
@@ -20,8 +20,14 @@ import {
   MemoryScope,
   ConsolidationConfig 
 } from './types';
-import { createSecretPointer } from './security';
+import { createSecretPointer, SecurityMode } from './security';
 import crypto from 'crypto';
+
+export interface MemorySystemConfig {
+  dbPath?: string;
+  openaiApiKey?: string;
+  securityPolicy?: SecurityMode | { [type: string]: SecurityMode };
+}
 
 export class MemorySystem {
   private store: VectorStore;
@@ -31,8 +37,12 @@ export class MemorySystem {
     this.store = new VectorStore();
   }
   
-  async initialize(dbPath?: string): Promise<void> {
-    await this.store.initialize(dbPath);
+  async initialize(config?: MemorySystemConfig): Promise<void> {
+    const storeConfig: StoreConfig = {
+      dbPath: config?.dbPath,
+      securityPolicy: config?.securityPolicy,
+    };
+    await this.store.initialize(storeConfig);
     this.initialized = true;
   }
   
@@ -265,5 +275,6 @@ export class MemorySystem {
 
 // Re-exports
 export { Memory, MemoryType, MemoryQuery, SearchResult, WriteResult, MemoryScope };
-export { createSecretPointer } from './security';
+export { createSecretPointer, SecurityMode, applySecurityPolicy } from './security';
 export { ConsolidationConfig, ConsolidationPlan } from './consolidate';
+export { MemorySystemConfig };

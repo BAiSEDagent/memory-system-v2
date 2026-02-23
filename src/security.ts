@@ -4,6 +4,17 @@
  * Prevents credential leakage in memory storage
  */
 
+export type SecurityMode = 'reject' | 'redact' | 'warn';
+
+export interface SecurityPolicy {
+  mode: SecurityMode;
+  // Type-specific defaults
+  factMode?: SecurityMode;      // default: 'reject'
+  preferenceMode?: SecurityMode; // default: 'reject'
+  learningMode?: SecurityMode;   // default: 'redact'
+  conversationMode?: SecurityMode; // default: 'redact'
+}
+
 export interface RedactionResult {
   content: string;
   redacted: boolean;
@@ -11,59 +22,83 @@ export interface RedactionResult {
   redactedPatterns: string[];
 }
 
-// Patterns that indicate secrets
+export interface SecretCheckResult {
+  hasSecrets: boolean;
+  types: string[];
+  matches: string[];
+}
+
+// Patterns that indicate secrets (with context requirements)
 const SECRET_PATTERNS = [
-  // API keys
-  /\b(sk-[a-zA-Z0-9]{20,})\b/g,
-  /\b(api[_-]?key[_-]?[:=]?\s*[a-zA-Z0-9]{16,})\b/gi,
+  // API keys with clear prefix
+  { pattern: /\b(sk-[a-zA-Z0-9]{20,})\b/g, type: 'api_key', requiresContext: false },
+  { pattern: /\b(api[_-]?key\s*[:=]\s*['"]?[a-zA-Z0-9]{16,}['"]?)/gi, type: 'api_key', requiresContext: false },
   
-  // Private keys (common formats)
-  /-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----/g,
-  /\b(0x)?[a-fA-F0-9]{64}\b/g,  // Ethereum private key
+  // Private keys with PEM headers
+  { pattern: /-----BEGIN (RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----[\s\S]*?-----END/g, type: 'private_key', requiresContext: false },
   
-  // Passwords and tokens
-  /\b(password[:=]?\s*\S{8,})\b/gi,
-  /\b(token[:=]?\s*[a-zA-Z0-9]{16,})\b/gi,
-  /\b(secret[:=]?\s*\S{8,})\b/gi,
+  // Passwords and tokens with labels
+  { pattern: /\b(password|passwd|pwd)\s*[:=]\s*['"]?\S{8,}['"]?/gi, type: 'password', requiresContext: false },
+  { pattern: /\b(token|bearer)\s*[:=]\s*['"]?[a-zA-Z0-9_-]{16,}['"]?/gi, type: 'token', requiresContext: false },
+  { pattern: /\b(secret|api_secret)\s*[:=]\s*['"]?\S{8,}['"]?/gi, type: 'secret', requiresContext: false },
   
-  // Session/auth headers
-  /\b(Bearer\s+[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+)\b/g,  // JWT
-  /\b(session[_-]?id[:=]?\s*[a-zA-Z0-9]{16,})\b/gi,
+  // Session/auth with clear labels
+  { pattern: /\b(session[_-]?id|session[_-]?token)\s*[:=]\s*['"]?[a-zA-Z0-9]{8,}['"]?/gi, type: 'session', requiresContext: false },
+  { pattern: /\bAuthorization:\s*Bearer\s+[a-zA-Z0-9_-]+/gi, type: 'jwt', requiresContext: false },
   
-  // Environment variable values (not names)
-  /\b([A-Z_]+_(?:KEY|TOKEN|SECRET|PASSWORD)=)([^\s"']+)\b/g,
+  // Environment variable assignments (values only)
+  { pattern: /\b([A-Z_]+_(?:KEY|TOKEN|SECRET|PASSWORD))=(['"]?)([^\s"'\n]+)\2/g, type: 'env_secret', requiresContext: false },
 ];
 
-// Allowed patterns (not secrets)
-const ALLOWED_PATTERNS = [
-  // Contract addresses (public)
-  /\b(0x[a-fA-F0-9]{40})\b/g,
-  // ENS names
-  /\b([a-z0-9-]+\.eth)\b/g,
-  // Public URLs
-  /\bhttps:\/\/[^\s"']+\b/g,
-];
+// 64-hex pattern that requires context to be considered a private key
+const PRIVATE_KEY_CONTEXTS = ['private', 'secret', 'key', 'pk', 'signing', 'wallet'];
+
+/**
+ * Check if 64-hex string is likely a private key based on context
+ */
+function isPrivateKeyWithContext(content: string, match: string): boolean {
+  // If it's exactly 64 hex chars with 0x prefix, check surrounding context
+  if (!/^0x[a-fA-F0-9]{64}$/.test(match)) return false;
+  
+  // Find position in content
+  const idx = content.toLowerCase().indexOf(match.toLowerCase());
+  if (idx === -1) return false;
+  
+  // Get surrounding context (50 chars before/after)
+  const before = content.slice(Math.max(0, idx - 50), idx).toLowerCase();
+  const after = content.slice(idx + match.length, idx + match.length + 50).toLowerCase();
+  const context = before + ' ' + after;
+  
+  // Check for private key indicators in context
+  return PRIVATE_KEY_CONTEXTS.some(ctx => context.includes(ctx));
+}
 
 /**
  * Detect and redact secrets from content
- * Returns redacted content + metadata about what was removed
  */
-export function redactSecrets(content: string): RedactionResult {
+export function redactSecrets(content: string, mode: SecurityMode = 'redact'): RedactionResult {
   let redacted = content;
   let count = 0;
   const patterns: string[] = [];
   
-  for (const pattern of SECRET_PATTERNS) {
-    const matches = content.match(pattern);
-    if (matches) {
-      for (const match of matches) {
-        // Check if it's actually a public address (false positive)
-        if (isPublicAddress(match)) continue;
-        
-        redacted = redacted.replace(match, `[REDACTED:${detectType(match)}]`);
-        count++;
-        patterns.push(detectType(match));
+  for (const { pattern, type, requiresContext } of SECRET_PATTERNS) {
+    const matches = content.matchAll(pattern);
+    for (const match of matches) {
+      const matchedText = match[0];
+      
+      // Skip if requires context and doesn't have it
+      if (requiresContext && !isPrivateKeyWithContext(content, matchedText)) {
+        continue;
       }
+      
+      // Skip public addresses (40 hex chars after 0x)
+      if (/^0x[a-fA-F0-9]{40}$/i.test(matchedText)) {
+        continue;
+      }
+      
+      redacted = redacted.replace(matchedText, `[REDACTED:${type}]`);
+      count++;
+      patterns.push(type);
     }
   }
   
@@ -78,24 +113,80 @@ export function redactSecrets(content: string): RedactionResult {
 /**
  * Check if content contains secrets (for validation)
  */
-export function containsSecrets(content: string): { hasSecrets: boolean; types: string[] } {
+export function containsSecrets(content: string): SecretCheckResult {
   const types: string[] = [];
+  const matches: string[] = [];
   
-  for (const pattern of SECRET_PATTERNS) {
-    const matches = content.match(pattern);
-    if (matches) {
-      for (const match of matches) {
-        if (!isPublicAddress(match)) {
-          types.push(detectType(match));
-        }
+  for (const { pattern, type, requiresContext } of SECRET_PATTERNS) {
+    const found = content.matchAll(pattern);
+    for (const match of found) {
+      const matchedText = match[0];
+      
+      if (requiresContext && !isPrivateKeyWithContext(content, matchedText)) {
+        continue;
       }
+      
+      if (/^0x[a-fA-F0-9]{40}$/i.test(matchedText)) {
+        continue;
+      }
+      
+      types.push(type);
+      matches.push(matchedText.slice(0, 50)); // Truncate for logging
     }
   }
   
   return {
     hasSecrets: types.length > 0,
     types: [...new Set(types)],
+    matches,
   };
+}
+
+/**
+ * Apply security policy to content
+ */
+export function applySecurityPolicy(
+  content: string,
+  policy: SecurityMode,
+  type?: string
+): { safe: boolean; content: string; error?: string } {
+  const check = containsSecrets(content);
+  
+  if (!check.hasSecrets) {
+    return { safe: true, content };
+  }
+  
+  switch (policy) {
+    case 'reject':
+      return {
+        safe: false,
+        content,
+        error: `Security policy violation: ${check.types.join(', ')} detected. ` +
+               `Use createSecretPointer() instead of storing values.`,
+      };
+      
+    case 'warn':
+      console.warn(`[Security] Secrets detected: ${check.types.join(', ')}`);
+      return { safe: true, content };
+      
+    case 'redact':
+    default:
+      const redaction = redactSecrets(content, 'redact');
+      console.warn(`[Security] Redacted ${redaction.redactionCount} secrets: ${redaction.redactedPatterns.join(', ')}`);
+      return { safe: true, content: redaction.content };
+  }
+}
+
+/**
+ * Get default security mode for memory type
+ */
+export function getDefaultSecurityMode(type: string): SecurityMode {
+  // Facts and preferences should be strict (stable data)
+  if (type === 'fact' || type === 'preference') return 'reject';
+  // Learnings and conversations can be redacted
+  if (type === 'learning' || type === 'conversation') return 'redact';
+  // Tasks might contain sensitive info
+  return 'redact';
 }
 
 /**
@@ -103,24 +194,4 @@ export function containsSecrets(content: string): { hasSecrets: boolean; types: 
  */
 export function createSecretPointer(secretName: string): string {
   return `secret://${secretName}`;
-}
-
-function isPublicAddress(match: string): boolean {
-  // Ethereum address (40 hex chars after 0x) - public
-  if (/^0x[a-fA-F0-9]{40}$/.test(match)) return true;
-  // ENS name - public
-  if (/\.eth$/.test(match)) return true;
-  return false;
-}
-
-function detectType(match: string): string {
-  if (match.startsWith('sk-')) return 'api_key';
-  if (match.includes('PRIVATE KEY')) return 'private_key';
-  if (/^0x[a-f0-9]{64}$/i.test(match)) return 'private_key';
-  if (/password/i.test(match)) return 'password';
-  if (/token/i.test(match)) return 'token';
-  if (/secret/i.test(match)) return 'secret';
-  if (/Bearer/i.test(match)) return 'jwt';
-  if (/session/i.test(match)) return 'session';
-  return 'sensitive';
 }

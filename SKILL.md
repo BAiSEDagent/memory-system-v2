@@ -76,6 +76,18 @@ Every memory is written with a **scope**:
 - Session tokens, cookies, Authorization headers
 - Any secret material that enables account access
 
+### Security Policy
+```typescript
+const memory = new MemorySystem({
+  securityPolicy: {
+    mode: 'reject',  // 'reject' | 'redact' | 'warn'
+    // reject = throw error if secrets detected (default for fact/preference)
+    // redact = store with [REDACTED] placeholders
+    // warn = console.warn but store anyway
+  }
+});
+```
+
 ### Redaction
 - Apply secret detectors to content and metadata
 - Store redacted content by default
@@ -84,7 +96,7 @@ Every memory is written with a **scope**:
   - `secret://polygent_signing_key`
 
 ### Fact type restrictions
-- **Allowed**: contract addresses, public URLs, non-sensitive IDs, environment variable names (NOT values)
+- **Allowed**: contract addresses (40-hex), public URLs, non-sensitive IDs, environment variable names (NOT values)
 - **Not allowed**: credentials, tokens, raw IPs tied to personal identity
 
 ---
@@ -114,7 +126,8 @@ import { MemorySystem } from '@baised/memory-system-v2';
 
 const memory = new MemorySystem({
   dbPath: "~/.baised/memory.db",
-  openaiApiKey: process.env.OPENAI_API_KEY
+  openaiApiKey: process.env.OPENAI_API_KEY,
+  securityPolicy: { mode: 'reject' }  // strict mode
 });
 
 await memory.initialize();
@@ -144,7 +157,8 @@ const results = await memory.search({
   scope: 'project:baised',
   type: 'learning',
   limit: 5,
-  minConfidence: 0.7
+  minConfidence: 0.7,
+  includeArchived: false  // default
 });
 
 // [{ memory, similarity, explain? }, ...]
